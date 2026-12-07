@@ -8,6 +8,21 @@ Repository: **https://github.com/revanthlol/hopscot**
 
 Branch: **input-test-2026-12-07**
 
+For a standard build-and-install from ordinary 64-bit Windows PowerShell:
+
+```powershell
+curl.exe -fsSL https://raw.githubusercontent.com/revanthlol/hopscot/input-test-2026-12-07/scripts/install-windows.ps1 -o "$env:TEMP\hopscot-install.ps1"
+if ($LASTEXITCODE -eq 0) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\hopscot-install.ps1" }
+```
+
+This clones into `%LOCALAPPDATA%\Hopscot\source`, runs the scoped build/tests,
+installs into `%LOCALAPPDATA%\Programs\Hopscot` and creates a Start-menu shortcut.
+It checks and installs missing Git, Rust MSVC and Visual Studio C++ Build Tools/
+Windows SDK, bootstrapping WinGet if needed. Approve the C++ installer UAC prompt;
+the first setup may download several gigabytes. It does not enable autostart or
+replace existing pairing configuration. Manual steps below remain useful for
+diagnosis. If setup requires a reboot, restart and rerun the same command.
+
 This is a candidate for testing seamless mouse and keyboard sharing with the Linux laptop. It includes prepared portal-token persistence, fail-fast Windows SendInput handling, outgoing peer fingerprint verification, and `hopscot cli fingerprint` for console pairing. It is not a completed hardware validation or a production release.
 
 Use this branch, not `main`, `rename-hopscot` or any individual PR branch. Read `AGENTS.md`, this document, `docs/testing/home-test.md` and `docs/plans/2026-12-07-hopscot-roadmap.md` fully before making changes. The current user's instructions supersede older project scope restrictions where explicitly authorized: plan the later features, but implement only fixes necessary for this input-sharing test.
