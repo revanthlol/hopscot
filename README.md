@@ -2,6 +2,25 @@
 
 Cross-platform software KVM for KDE Plasma and Windows, based on lan-mouse.
 
+## Home-test candidate
+
+The `input-test-2026-12-07` branch prepares Linux/KDE and Windows console builds
+for real mouse-and-keyboard tests. It combines the prepared PR #515 portal-token,
+PR #516 Windows input-refusal and PR #533 outgoing peer-verification changes as
+a test candidate; these changes have not been promoted to `main` on the strength
+of a build alone. Hardware validation is pending.
+
+- [Feature implementation plan](docs/plans/2026-12-07-hopscot-roadmap.md)
+- [Windows Antigravity build prompt](docs/testing/ANTIGRAVITY-WINDOWS.md)
+- [Pairing and home-test checklist](docs/testing/home-test.md)
+
+`hopscot cli fingerprint` prints this device's public fingerprint for manual
+pairing. Authorize verified fingerprints on both peers. Windows currently uses
+the console interface; clipboard, file transfer and Android are not implemented
+by this candidate. Build scripts are `scripts/build-windows.ps1` and
+`scripts/install-linux.sh`; the latter installs a built KDE release for the
+current user without autostart or replacing configuration.
+
 The badges below describe the upstream project.
 
 [![CI](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml) [![Cachix](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml) [![Release](https://github.com/feschber/lan-mouse/actions/workflows/release.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/release.yml)
@@ -534,4 +553,8 @@ instructions and upstream project links above retain their upstream names.
   files and release artifact names to Hopscot; internal workspace crate names remain.
 - Upstream PRs merged: none. PR #515 (capture-token persistence), #516 (SendInput
   fail-fast) and #533 (outgoing peer authentication) are separate review branches.
+- The home-test candidate applies the prepared changes from those branches for
+  combined testing, retaining their source history/credit. It adds the console
+  fingerprint command, planning/testing documentation and scoped build/install
+  helpers. Promotion to `main` remains gated on hardware results.
 - Further changes will be recorded here after review and hardware testing.

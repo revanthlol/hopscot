@@ -16,6 +16,8 @@ pub enum CliError {
     ServiceNotRunning(#[from] ConnectionError),
     #[error("error communicating with service: {0}")]
     Ipc(#[from] IpcError),
+    #[error("service did not return its public fingerprint")]
+    FingerprintUnavailable,
 }
 
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
@@ -41,6 +43,8 @@ struct Client {
 
 #[derive(Clone, Subcommand, Debug, PartialEq, Eq)]
 enum CliSubcommand {
+    /// show this device's public certificate fingerprint for pairing
+    Fingerprint,
     /// add a new client
     AddClient(Client),
     /// remove an existing client
@@ -82,9 +86,33 @@ pub async fn run(args: CliArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_command_is_available_for_console_pairing() {
+        assert!(CliArgs::try_parse_from(["hopscot-cli", "fingerprint"]).is_ok());
+    }
+}
+
 async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
     let (mut rx, mut tx) = connect_async(Some(Duration::from_millis(500))).await?;
     match cmd {
+        CliSubcommand::Fingerprint => {
+            tx.request(FrontendRequest::Sync).await?;
+            return tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(event) = rx.next().await {
+                    if let FrontendEvent::PublicKeyFingerprint(fingerprint) = event? {
+                        println!("{fingerprint}");
+                        return Ok(());
+                    }
+                }
+                Err(CliError::FingerprintUnavailable)
+            })
+            .await
+            .map_err(|_| CliError::FingerprintUnavailable)?;
+        }
         CliSubcommand::AddClient(Client {
             hostname,
             port,
