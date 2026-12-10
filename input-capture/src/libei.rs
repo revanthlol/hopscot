@@ -525,15 +525,19 @@ async fn do_capture_session(
                     };
 
                     // find client corresponding to barrier
-                    let pos = match pos_for_barrier_id.get(&barrier_id) {
-                        Some(id) => *id,
+                    let (barrier_id, pos) = match pos_for_barrier_id.get(&barrier_id) {
+                        Some(id) => (barrier_id, *id),
                         None => {
                             log::warn!("INVALID BARRIER ID: Id {barrier_id} does not exist!");
                             let id = find_corresponding_client(&barriers, activated.cursor_position().expect("no cursor position reported by compositor"));
                             let pos = *pos_for_barrier_id.get(&id).expect("invalid barrier id");
-                            pos
+                            (id, pos)
                         },
                     };
+                    let barrier_rect = barriers
+                        .iter()
+                        .find(|b| b.barrier_id == barrier_id)
+                        .map(|b| b.position);
                     current_pos.replace(Some(pos));
 
                     // client entered => send event
@@ -553,7 +557,7 @@ async fn do_capture_session(
                         },
                     }
 
-                    release_capture(input_capture, session, activated, pos).await?;
+                    release_capture(input_capture, session, activated, pos, barrier_rect).await?;
 
                 }
                 _ = notify_release.notified() => { /* capture release -> we are not capturing anyway, so ignore */
@@ -592,28 +596,59 @@ async fn do_capture_session(
     Ok(())
 }
 
+fn safe_release_position(
+    pos: Position,
+    barrier: Option<(i32, i32, i32, i32)>,
+    (x, y): (f32, f32),
+) -> (f64, f64) {
+    let (x, y) = (x as f64, y as f64);
+    let Some((bx1, by1, bx2, by2)) = barrier else {
+        let (dx, dy) = match pos {
+            Position::Left => (2., 0.),
+            Position::Right => (-2., 0.),
+            Position::Top => (0., 2.),
+            Position::Bottom => (0., -2.),
+        };
+        return (x + dx, y + dy);
+    };
+    let (bx1, by1, bx2, by2) = (bx1 as f64, by1 as f64, bx2 as f64, by2 as f64);
+    match pos {
+        Position::Left => (
+            (x + 2.0).max(bx1 + 2.0),
+            y.clamp(by1 + 1.0, (by2 - 1.0).max(by1 + 1.0)),
+        ),
+        Position::Right => (
+            (x - 2.0).min(bx1 - 2.0),
+            y.clamp(by1 + 1.0, (by2 - 1.0).max(by1 + 1.0)),
+        ),
+        Position::Top => (
+            x.clamp(bx1 + 1.0, (bx2 - 1.0).max(bx1 + 1.0)),
+            (y + 2.0).max(by1 + 2.0),
+        ),
+        Position::Bottom => (
+            x.clamp(bx1 + 1.0, (bx2 - 1.0).max(bx1 + 1.0)),
+            (y - 2.0).min(by1 - 2.0),
+        ),
+    }
+}
+
 async fn release_capture(
     input_capture: &InputCapture,
     session: &Session<InputCapture>,
     activated: Activated,
     current_pos: Position,
+    barrier: Option<(i32, i32, i32, i32)>,
 ) -> Result<(), CaptureError> {
     if let Some(activation_id) = activated.activation_id() {
         log::debug!("releasing input capture {activation_id}");
     }
-    let (x, y) = activated
+    let pos = activated
         .cursor_position()
         .expect("compositor did not report cursor position!");
-    log::debug!("client entered @ ({x}, {y})");
-    let (dx, dy) = match current_pos {
-        // offset cursor position to not enter again immediately
-        Position::Left => (1., 0.),
-        Position::Right => (-1., 0.),
-        Position::Top => (0., 1.),
-        Position::Bottom => (0., -1.),
-    };
-    // release 1px to the right of the entered zone
-    let cursor_position = (x as f64 + dx, y as f64 + dy);
+    log::debug!("client entered @ ({}, {})", pos.0, pos.1);
+    // Clamp inside the screen past the activated barrier so fast overshoots
+    // (e.g. KWin reporting x = -46.0) do not release behind the barrier.
+    let cursor_position = safe_release_position(current_pos, barrier, pos);
     let release_options = ReleaseOptions::default()
         .set_activation_id(activated.activation_id())
         .set_cursor_position(Some(cursor_position));
@@ -758,5 +793,29 @@ impl Stream for LibeiInputCapture {
             },
             Poll::Pending => self.event_rx.poll_recv(cx).map(|e| e.map(Result::Ok)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_position_clamps_overshoot_inside_screen() {
+        let left_barrier = Some((0, 0, 0, 1079));
+        assert_eq!(
+            safe_release_position(Position::Left, left_barrier, (-46.0, 395.5)),
+            (2.0, 395.5)
+        );
+        assert_eq!(
+            safe_release_position(Position::Left, left_barrier, (-22.0, -4.5)),
+            (2.0, 1.0)
+        );
+
+        let right_barrier = Some((1920, 0, 1920, 1079));
+        assert_eq!(
+            safe_release_position(Position::Right, right_barrier, (1955.0, 1200.0)),
+            (1918.0, 1078.0)
+        );
     }
 }
