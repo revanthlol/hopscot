@@ -33,6 +33,8 @@ pub enum EmulationError {
     Ashpd(#[from] ashpd::Error),
     #[error("io error: `{0}`")]
     Io(#[from] io::Error),
+    #[error("input refused by OS privilege boundary")]
+    InputRefused { dx: f64, dy: f64 },
 }
 
 #[derive(Debug, Error)]

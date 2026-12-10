@@ -20,6 +20,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
@@ -67,6 +68,8 @@ pub struct Service {
     incoming_conns: HashSet<SocketAddr>,
     /// incoming peers currently controlling this device
     incoming_controlling: HashSet<SocketAddr>,
+    /// virtual return-edge travel accumulated while OS privilege boundary blocks injection
+    uipi_escape: UipiEscapeTracker,
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
@@ -134,6 +137,7 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             incoming_controlling: Default::default(),
+            uipi_escape: Default::default(),
             next_trigger_handle: 0,
             rejected_peers,
         };
@@ -311,11 +315,13 @@ impl Service {
                 } else {
                     self.update_incoming(addr, pos, fingerprint);
                 }
+                self.uipi_escape.clear(addr);
                 if self.incoming_controlling.insert(addr) {
                     self.capture.incoming_entered(pos);
                 }
             }
             EmulationEvent::Left { addr } => {
+                self.uipi_escape.clear(addr);
                 if self.incoming_controlling.remove(&addr) {
                     if let Some(pos) = self
                         .incoming_conn_info
@@ -328,6 +334,7 @@ impl Service {
                 }
             }
             EmulationEvent::Disconnected { addr } => {
+                self.uipi_escape.clear(addr);
                 if self.incoming_controlling.remove(&addr) {
                     if let Some(pos) = self
                         .incoming_conn_info
@@ -361,6 +368,33 @@ impl Service {
             EmulationEvent::ReleaseNotify => self.capture.release(),
             EmulationEvent::Connected { addr, fingerprint } => {
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
+            }
+            EmulationEvent::MotionResumed { addr } => {
+                self.uipi_escape.clear(addr);
+            }
+            EmulationEvent::MotionRefused { addr, dx, dy } => {
+                if !self.incoming_controlling.contains(&addr) {
+                    return;
+                }
+                let Some(pos) = self
+                    .incoming_conn_info
+                    .values()
+                    .find(|i| i.addr == addr)
+                    .map(|i| i.pos)
+                else {
+                    return;
+                };
+                if self
+                    .uipi_escape
+                    .record_refused(addr, pos, dx, dy, Instant::now())
+                {
+                    log::info!(
+                        "releasing control back to {addr} ({pos}) after UIPI-blocked edge swipe"
+                    );
+                    self.incoming_controlling.remove(&addr);
+                    self.capture.incoming_left(pos);
+                    self.emulation.send_leave_event(addr);
+                }
             }
             EmulationEvent::PeerHello { addr, commit } => {
                 // Map the peer's source addr back to its client handle
@@ -679,5 +713,96 @@ impl std::fmt::Display for HookKind {
             HookKind::Enter => f.write_str("enter"),
             HookKind::Leave => f.write_str("leave"),
         }
+    }
+}
+
+const UIPI_ESCAPE_TRAVEL_PX: f64 = 120.0;
+const UIPI_ESCAPE_DECAY: Duration = Duration::from_millis(400);
+
+#[derive(Default)]
+struct UipiEscapeTracker {
+    per_peer: HashMap<SocketAddr, (f64, Instant)>,
+}
+
+impl UipiEscapeTracker {
+    fn clear(&mut self, addr: SocketAddr) {
+        self.per_peer.remove(&addr);
+    }
+
+    /// Accumulates refused motion toward the edge where `pos` connects; returns true
+    /// once net outward travel crosses `UIPI_ESCAPE_TRAVEL_PX` so control can return cleanly.
+    fn record_refused(
+        &mut self,
+        addr: SocketAddr,
+        pos: Position,
+        dx: f64,
+        dy: f64,
+        now: Instant,
+    ) -> bool {
+        let outward = match pos {
+            Position::Left => -dx,
+            Position::Right => dx,
+            Position::Top => -dy,
+            Position::Bottom => dy,
+        };
+        let (mut travel, last_at) = self.per_peer.get(&addr).copied().unwrap_or((0.0, now));
+        if now.saturating_duration_since(last_at) > UIPI_ESCAPE_DECAY {
+            travel = 0.0;
+        }
+        travel = (travel + outward).max(0.0);
+        if travel >= UIPI_ESCAPE_TRAVEL_PX {
+            self.per_peer.remove(&addr);
+            return true;
+        }
+        self.per_peer.insert(addr, (travel, now));
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn uipi_escape_triggers_when_swiping_back_toward_peer() {
+        let mut tracker = UipiEscapeTracker::default();
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 111), 4242));
+        let start = Instant::now();
+
+        // Moving left (inward onto Windows) never trips escape back to right peer.
+        assert!(!tracker.record_refused(peer, Position::Right, -200.0, 0.0, start));
+        // Small rightward nudges below threshold keep accumulating.
+        assert!(!tracker.record_refused(
+            peer,
+            Position::Right,
+            60.0,
+            0.0,
+            start + Duration::from_millis(20),
+        ));
+        // Crossing threshold releases back to Linux.
+        assert!(tracker.record_refused(
+            peer,
+            Position::Right,
+            70.0,
+            0.0,
+            start + Duration::from_millis(40),
+        ));
+    }
+
+    #[test]
+    fn uipi_escape_decays_after_pause() {
+        let mut tracker = UipiEscapeTracker::default();
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 111), 4242));
+        let start = Instant::now();
+
+        assert!(!tracker.record_refused(peer, Position::Right, 90.0, 0.0, start));
+        assert!(!tracker.record_refused(
+            peer,
+            Position::Right,
+            90.0,
+            0.0,
+            start + Duration::from_millis(500),
+        ));
     }
 }

@@ -40,7 +40,11 @@ pub async fn run(config: Config, _args: TestEmulationArgs) -> Result<(), InputEm
             offset = new_offset;
             let (dx, dy) = (relative_motion.0 as f64, relative_motion.1 as f64);
             let event = Event::Pointer(PointerEvent::Motion { time: 0, dx, dy });
-            emulation.consume(event, 0).await?;
+            if let Err(e) = emulation.consume(event, 0).await {
+                if !matches!(e, input_emulation::EmulationError::InputRefused { .. }) {
+                    return Err(e.into());
+                }
+            }
         }
     }
 }

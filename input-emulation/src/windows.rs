@@ -56,7 +56,7 @@ impl WindowsEmulation {
         (ix, iy)
     }
 
-    fn handle_send_result(&mut self, res: Result<(), EmulationError>) {
+    fn handle_send_result(&mut self, res: Result<(), EmulationError>) -> bool {
         if let Err(e) = res {
             self.kill_repeat_task();
             self.rem_x = 0.0;
@@ -70,7 +70,9 @@ impl WindowsEmulation {
                     "{e}; keeping emulation active for automatic recovery on normal windows (use elevated mode to control admin windows)"
                 );
             }
+            return true;
         }
+        false
     }
 
     fn release_pressed_buttons(&mut self) {
@@ -83,6 +85,10 @@ impl WindowsEmulation {
 #[async_trait]
 impl Emulation for WindowsEmulation {
     async fn consume(&mut self, event: Event, _: EmulationHandle) -> Result<(), EmulationError> {
+        let refused_motion = match event {
+            Event::Pointer(PointerEvent::Motion { dx, dy, .. }) => Some((dx, dy)),
+            _ => None,
+        };
         let res = match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
@@ -134,7 +140,12 @@ impl Emulation for WindowsEmulation {
                 KeyboardEvent::Modifiers { .. } => Ok(()),
             },
         };
-        self.handle_send_result(res);
+        let refused = self.handle_send_result(res);
+        if refused {
+            if let Some((dx, dy)) = refused_motion {
+                return Err(EmulationError::InputRefused { dx, dy });
+            }
+        }
         Ok(())
     }
 

@@ -10,6 +10,8 @@ PR #516 Windows input-refusal and PR #533 outgoing peer-verification changes as
 a test candidate; these changes have not been promoted to `main` on the strength
 of a build alone. Hardware validation is pending.
 
+- [Setup guide (prebuilt binaries, new Wi-Fi pairing & direct LAN cable)](docs/SETUP.md)
+- [Beamer-inspired UX & protocol roadmap](docs/plans/2026-12-10-beamer-ux-roadmap.md)
 - [Feature implementation plan](docs/plans/2026-12-07-hopscot-roadmap.md)
 - [Windows Antigravity build prompt](docs/testing/ANTIGRAVITY-WINDOWS.md)
 - [Pairing and home-test checklist](docs/testing/home-test.md)

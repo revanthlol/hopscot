@@ -134,6 +134,8 @@ thread_local! {
     static RAW_INPUT_SEEN: Cell<bool> = const { Cell::new(false) };
     /// timestamp of last Hopscot-injected mouse move (used to ignore Raw Input echo)
     static LAST_INJECTED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// debounce injected edge crossings so returning control emits one Begin rather than a burst
+    static LAST_INJECTED_EDGE_AT: Cell<Option<(Position, Instant)>> = const { Cell::new(None) };
 }
 
 fn get_msg() -> Option<MSG> {
@@ -263,6 +265,7 @@ fn start_routine(
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
                     PREV_POS.take();
+                    LAST_INJECTED_EDGE_AT.set(None);
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
@@ -359,7 +362,11 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
                     display_util::entered_barrier(prev_pos, curr_pos, displays)
                 });
                 if let Some(pos) = entered {
-                    if CLIENTS.with_borrow(|clients| clients.contains(&pos)) {
+                    let debounced = LAST_INJECTED_EDGE_AT
+                        .get()
+                        .is_some_and(|(p, t)| p == pos && t.elapsed() < Duration::from_millis(150));
+                    if !debounced && CLIENTS.with_borrow(|clients| clients.contains(&pos)) {
+                        LAST_INJECTED_EDGE_AT.set(Some((pos, Instant::now())));
                         let _ = try_send_event(pos, CaptureEvent::Begin);
                     }
                 }

@@ -1,13 +1,13 @@
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
-use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
-use input_event::Event;
+use input_emulation::{EmulationError, EmulationHandle, InputEmulation, InputEmulationError};
+use input_event::{Event, PointerEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     rc::Rc,
     time::{Duration, Instant},
@@ -57,6 +57,16 @@ pub(crate) enum EmulationEvent {
     EmulationEnabled,
     /// capture should be released
     ReleaseNotify,
+    /// pointer motion refused by OS privilege boundary (e.g. Windows UIPI)
+    MotionRefused {
+        addr: SocketAddr,
+        dx: f64,
+        dy: f64,
+    },
+    /// pointer motion succeeded again after a privilege boundary block
+    MotionResumed {
+        addr: SocketAddr,
+    },
     /// peer sent us a Hello with its build commit hash. Used to
     /// populate `client_manager.peer_commit` from the listen side
     /// too — without this, peer-version visibility silently fails
@@ -261,6 +271,7 @@ impl EmulationProxy {
             request_rx,
             event_tx,
             handles: Default::default(),
+            refused_addrs: Default::default(),
             next_id: 0,
         };
         let task = spawn_local(emulation_task.run());
@@ -320,6 +331,7 @@ struct EmulationTask {
     request_rx: Receiver<ProxyRequest>,
     event_tx: Sender<EmulationEvent>,
     handles: HashMap<SocketAddr, EmulationHandle>,
+    refused_addrs: HashSet<SocketAddr>,
     next_id: EmulationHandle,
 }
 
@@ -402,9 +414,30 @@ impl EmulationTask {
                                 handle
                             }
                         };
-                        emulation.consume(event, handle).await?;
+                        let non_trivial_motion = matches!(
+                            event,
+                            Event::Pointer(PointerEvent::Motion { dx, dy, .. })
+                                if dx.abs() >= 1.0 || dy.abs() >= 1.0
+                        );
+                        match emulation.consume(event, handle).await {
+                            Ok(()) => {
+                                if non_trivial_motion && self.refused_addrs.remove(&addr) {
+                                    let _ = self.event_tx.send(EmulationEvent::MotionResumed { addr });
+                                }
+                            }
+                            Err(EmulationError::InputRefused { dx, dy }) => {
+                                self.refused_addrs.insert(addr);
+                                let _ = self.event_tx.send(EmulationEvent::MotionRefused {
+                                    addr,
+                                    dx,
+                                    dy,
+                                });
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                     },
                     ProxyRequest::Remove(addr) => {
+                        self.refused_addrs.remove(&addr);
                         if let Some(handle) = self.handles.remove(&addr) {
                             emulation.destroy(handle).await;
                         }
