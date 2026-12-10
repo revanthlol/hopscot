@@ -10,6 +10,7 @@ use std::io;
 use std::ops::BitOrAssign;
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
@@ -19,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, SendInput,
 };
-use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, XBUTTON1, XBUTTON2};
 
 use super::{Emulation, EmulationHandle};
 
@@ -33,6 +34,7 @@ pub(crate) struct WindowsEmulation {
     rem_y: f64,
     pressed_buttons: HashSet<u32>,
     last_refusal_log: Option<Instant>,
+    last_cursor: Option<(i32, i32)>,
 }
 
 impl WindowsEmulation {
@@ -43,6 +45,7 @@ impl WindowsEmulation {
             rem_y: 0.0,
             pressed_buttons: HashSet::new(),
             last_refusal_log: None,
+            last_cursor: None,
         })
     }
 
@@ -85,20 +88,27 @@ impl WindowsEmulation {
 #[async_trait]
 impl Emulation for WindowsEmulation {
     async fn consume(&mut self, event: Event, _: EmulationHandle) -> Result<(), EmulationError> {
-        let refused_motion = match event {
-            Event::Pointer(PointerEvent::Motion { dx, dy, .. }) => Some((dx, dy)),
-            _ => None,
-        };
+        if let Event::Pointer(PointerEvent::Motion { time: _, dx, dy }) = event {
+            let (ix, iy) = self.consume_subpixel(dx, dy);
+            if ix != 0 || iy != 0 {
+                let before = cursor_pos();
+                let res = rel_mouse(ix, iy);
+                if self.handle_send_result(res) {
+                    return Err(EmulationError::InputRefused { dx, dy });
+                }
+                let after = cursor_pos();
+                let (bdx, bdy) =
+                    blocked_motion_delta(ix, iy, dx, dy, self.last_cursor, before, after);
+                self.last_cursor = after.or(before);
+                if bdx != 0.0 || bdy != 0.0 {
+                    return Err(EmulationError::InputRefused { dx: bdx, dy: bdy });
+                }
+            }
+            return Ok(());
+        }
         let res = match event {
             Event::Pointer(pointer_event) => match pointer_event {
-                PointerEvent::Motion { time: _, dx, dy } => {
-                    let (ix, iy) = self.consume_subpixel(dx, dy);
-                    if ix != 0 || iy != 0 {
-                        rel_mouse(ix, iy)
-                    } else {
-                        Ok(())
-                    }
-                }
+                PointerEvent::Motion { .. } => unreachable!(),
                 PointerEvent::Button {
                     time: _,
                     button,
@@ -140,12 +150,7 @@ impl Emulation for WindowsEmulation {
                 KeyboardEvent::Modifiers { .. } => Ok(()),
             },
         };
-        let refused = self.handle_send_result(res);
-        if refused {
-            if let Some((dx, dy)) = refused_motion {
-                return Err(EmulationError::InputRefused { dx, dy });
-            }
-        }
+        self.handle_send_result(res);
         Ok(())
     }
 
@@ -156,6 +161,7 @@ impl Emulation for WindowsEmulation {
         self.release_pressed_buttons();
         self.rem_x = 0.0;
         self.rem_y = 0.0;
+        self.last_cursor = None;
     }
 
     async fn terminate(&mut self) {
@@ -163,6 +169,7 @@ impl Emulation for WindowsEmulation {
         self.release_pressed_buttons();
         self.rem_x = 0.0;
         self.rem_y = 0.0;
+        self.last_cursor = None;
     }
 }
 
@@ -199,6 +206,36 @@ impl WindowsEmulation {
 /// level has focus) or because another thread blocked input. Windows does not say
 /// which. Looping until the call succeeds would block the single-threaded runtime for
 /// as long as the refusal lasts, so the failure is reported to the caller instead.
+fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+fn blocked_motion_delta(
+    ix: i32,
+    iy: i32,
+    dx: f64,
+    dy: f64,
+    prev_cursor: Option<(i32, i32)>,
+    before: Option<(i32, i32)>,
+    after: Option<(i32, i32)>,
+) -> (f64, f64) {
+    let (Some((bx, by)), Some((ax, ay))) = (before, after) else {
+        return (dx, dy);
+    };
+    let (px, py) = prev_cursor.unwrap_or((bx, by));
+    let blocked_x = ix != 0 && ax == bx && ax == px;
+    let blocked_y = iy != 0 && ay == by && ay == py;
+    (
+        if blocked_x { dx } else { 0.0 },
+        if blocked_y { dy } else { 0.0 },
+    )
+}
+
 fn send_input(input: INPUT) -> Result<(), EmulationError> {
     // SAFETY: `input` is a fully initialized `INPUT` and `cbSize` is the size of one
     // `INPUT`, as required by `SendInput`.
@@ -347,5 +384,53 @@ mod tests {
         // Residual should now be ~0.2, -0.2
         assert_eq!(emu.consume_subpixel(0.4, -0.4), (0, 0));
         assert_eq!(emu.consume_subpixel(0.4, -0.4), (1, -1));
+    }
+
+    #[test]
+    fn blocked_motion_detects_silent_uipi_freeze_without_lag_false_positives() {
+        // Normal cursor motion where cursor displaced between before and after
+        assert_eq!(
+            blocked_motion_delta(
+                10,
+                0,
+                10.0,
+                0.0,
+                Some((500, 500)),
+                Some((500, 500)),
+                Some((510, 500))
+            ),
+            (0.0, 0.0)
+        );
+        // Deferred displacement seen at next packet's `before` vs `prev_cursor`
+        assert_eq!(
+            blocked_motion_delta(
+                10,
+                0,
+                10.0,
+                0.0,
+                Some((500, 500)),
+                Some((510, 500)),
+                Some((510, 500))
+            ),
+            (0.0, 0.0)
+        );
+        // Cursor completely frozen across consecutive packets (e.g. UIPI-blocked or edge-clamped without hook)
+        assert_eq!(
+            blocked_motion_delta(
+                12,
+                2,
+                12.0,
+                2.0,
+                Some((500, 500)),
+                Some((500, 500)),
+                Some((500, 500))
+            ),
+            (12.0, 2.0)
+        );
+        // GetCursorPos unavailable (e.g. UAC Secure Desktop) counts as blocked
+        assert_eq!(
+            blocked_motion_delta(12, 0, 12.0, 0.0, Some((500, 500)), None, None),
+            (12.0, 0.0)
+        );
     }
 }
