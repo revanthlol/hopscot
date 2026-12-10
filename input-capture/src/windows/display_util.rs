@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use windows::Win32::Foundation::RECT;
 
 use crate::Position;
@@ -96,4 +97,104 @@ pub(crate) fn clamp_to_display_bounds(
     let (min_x, max_x) = (display.left, display.right - 1);
     let (min_y, max_y) = (display.top, display.bottom - 1);
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+/// Detects an outward push from Raw Input while the Windows cursor is already clamped
+/// at a registered screen edge (`Left` / `Right` / `Top` / `Bottom`).
+pub(crate) fn edge_push_at_boundary(
+    cursor: (i32, i32),
+    dx: i32,
+    dy: i32,
+    displays: &[RECT],
+    clients: &HashSet<Position>,
+) -> Option<Position> {
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let (x, y) = cursor;
+    for d in displays {
+        let on_y = y >= d.top && y < d.bottom;
+        let on_x = x >= d.left && x < d.right;
+        if on_y && x <= d.left && dx < 0 && clients.contains(&Position::Left) {
+            let next = (x + dx.signum(), y);
+            if !in_display_region(next, displays) {
+                return Some(Position::Left);
+            }
+        }
+        if on_y && x >= d.right - 1 && dx > 0 && clients.contains(&Position::Right) {
+            let next = (x + dx.signum(), y);
+            if !in_display_region(next, displays) {
+                return Some(Position::Right);
+            }
+        }
+        if on_x && y <= d.top && dy < 0 && clients.contains(&Position::Top) {
+            let next = (x, y + dy.signum());
+            if !in_display_region(next, displays) {
+                return Some(Position::Top);
+            }
+        }
+        if on_x && y >= d.bottom - 1 && dy > 0 && clients.contains(&Position::Bottom) {
+            let next = (x, y + dy.signum());
+            if !in_display_region(next, displays) {
+                return Some(Position::Bottom);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hd() -> Vec<RECT> {
+        vec![RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }]
+    }
+
+    #[test]
+    fn edge_push_triggers_when_cursor_clamped_on_right_edge() {
+        let clients = HashSet::from([Position::Right]);
+        assert_eq!(
+            edge_push_at_boundary((1919, 500), 4, 0, &hd(), &clients),
+            Some(Position::Right)
+        );
+        assert_eq!(
+            edge_push_at_boundary((1918, 500), 4, 0, &hd(), &clients),
+            None
+        );
+    }
+
+    #[test]
+    fn edge_push_does_not_fire_across_internal_monitor_seam() {
+        let displays = vec![
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            RECT {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            },
+        ];
+        let clients = HashSet::from([Position::Right]);
+        // At x=1919 on monitor 1, monitor 2 is to the right, so don't capture.
+        assert_eq!(
+            edge_push_at_boundary((1919, 500), 5, 0, &displays, &clients),
+            None
+        );
+        // At x=3839 on monitor 2, outer right edge fires.
+        assert_eq!(
+            edge_push_at_boundary((3839, 500), 5, 0, &displays, &clients),
+            Some(Position::Right)
+        );
+    }
 }

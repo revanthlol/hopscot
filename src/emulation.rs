@@ -41,6 +41,10 @@ pub(crate) enum EmulationEvent {
         /// certificate fingerprint of the connection
         fingerprint: String,
     },
+    /// peer exited control of this device
+    Left {
+        addr: SocketAddr,
+    },
     /// connection closed
     Disconnected {
         addr: SocketAddr,
@@ -159,6 +163,9 @@ impl ListenTask {
                             ProtoEvent::Leave(_) => {
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                                self.event_tx
+                                    .send(EmulationEvent::Left { addr })
+                                    .expect("channel closed");
                             }
                             ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,

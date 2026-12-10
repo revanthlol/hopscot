@@ -51,6 +51,13 @@ impl AsyncFrontendRequestWriter {
         log::debug!("requesting: {json}");
         json.push('\n');
         self.tx.write_all(json.as_bytes()).await?;
+        self.tx.flush().await?;
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) -> Result<(), IpcError> {
+        self.tx.flush().await?;
+        self.tx.shutdown().await?;
         Ok(())
     }
 }

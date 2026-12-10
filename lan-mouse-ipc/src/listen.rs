@@ -100,7 +100,7 @@ impl AsyncFrontendListener {
         // TODO do simultaneously
         for tx in self.tx_streams.iter_mut() {
             // write len + payload
-            if tx.write(json.as_bytes()).await.is_err() {
+            if tx.write_all(json.as_bytes()).await.is_err() {
                 keep.push(false);
                 continue;
             }
@@ -124,9 +124,18 @@ impl Drop for AsyncFrontendListener {
 impl Stream for AsyncFrontendListener {
     type Item = Result<FrontendRequest, IpcError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Poll::Ready(Some(Ok(l))) = self.line_streams.poll_next_unpin(cx) {
-            let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
-            return Poll::Ready(Some(request));
+        loop {
+            match self.line_streams.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(l))) => {
+                    let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
+                    return Poll::Ready(Some(request));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    log::debug!("frontend ipc read error: {e}");
+                    continue;
+                }
+                Poll::Ready(None) | Poll::Pending => break,
+            }
         }
         let mut sync = false;
         while let Poll::Ready(Ok((stream, _))) = self.listener.poll_accept(cx) {

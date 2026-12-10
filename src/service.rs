@@ -65,6 +65,8 @@ pub struct Service {
     emulation_status: Status,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
+    /// incoming peers currently controlling this device
+    incoming_controlling: HashSet<SocketAddr>,
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
@@ -131,6 +133,7 @@ impl Service {
             emulation_status: Default::default(),
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
+            incoming_controlling: Default::default(),
             next_trigger_handle: 0,
             rejected_peers,
         };
@@ -308,8 +311,33 @@ impl Service {
                 } else {
                     self.update_incoming(addr, pos, fingerprint);
                 }
+                if self.incoming_controlling.insert(addr) {
+                    self.capture.incoming_entered(pos);
+                }
+            }
+            EmulationEvent::Left { addr } => {
+                if self.incoming_controlling.remove(&addr) {
+                    if let Some(pos) = self
+                        .incoming_conn_info
+                        .values()
+                        .find(|i| i.addr == addr)
+                        .map(|i| i.pos)
+                    {
+                        self.capture.incoming_left(pos);
+                    }
+                }
             }
             EmulationEvent::Disconnected { addr } => {
+                if self.incoming_controlling.remove(&addr) {
+                    if let Some(pos) = self
+                        .incoming_conn_info
+                        .values()
+                        .find(|i| i.addr == addr)
+                        .map(|i| i.pos)
+                    {
+                        self.capture.incoming_left(pos);
+                    }
+                }
                 if let Some(addr) = self.remove_incoming(addr) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
@@ -354,6 +382,7 @@ impl Service {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
+                    self.incoming_controlling.remove(&incoming.addr);
                     self.emulation.send_leave_event(incoming.addr);
                 }
             }

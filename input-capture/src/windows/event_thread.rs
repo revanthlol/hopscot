@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ptr::addr_of_mut;
+use std::time::{Duration, Instant};
 
 use std::default::Default;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -8,26 +9,32 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
-    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos, GetMessageW, HOOKPROC, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW,
+    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
-    BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, HOPSCOT_INJECTED_EXTRA_INFO,
+    KeyboardEvent, PointerEvent,
     scancode::{self, Linux},
 };
 
@@ -98,10 +105,6 @@ enum ClientUpdate {
     Destroy(Position),
 }
 
-fn blocking_send_event(pos: Position, event: CaptureEvent) {
-    EVENT_TX.with_borrow_mut(|tx| tx.as_mut().unwrap().blocking_send((pos, event)).unwrap())
-}
-
 fn try_send_event(
     pos: Position,
     event: CaptureEvent,
@@ -122,6 +125,10 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    /// whether Raw Input mouse deltas have been observed on this session
+    static RAW_INPUT_SEEN: Cell<bool> = const { Cell::new(false) };
+    /// timestamp of last Hopscot-injected mouse move (used to ignore Raw Input echo)
+    static LAST_INJECTED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn get_msg() -> Option<MSG> {
@@ -202,8 +209,8 @@ fn start_routine(
         }
     }
 
-    /* window is used ro receive WM_DISPLAYCHANGE messages */
-    unsafe {
+    /* window is used to receive WM_DISPLAYCHANGE and Raw Input WM_INPUT messages */
+    let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
             w!("lan-mouse-message-window-class"),
@@ -218,7 +225,19 @@ fn start_routine(
             Some(instance),
             None,
         )
-        .expect("CreateWindowExW");
+        .expect("CreateWindowExW")
+    };
+
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    };
+    if let Err(e) =
+        unsafe { RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
+    {
+        log::warn!("failed to register raw mouse input, falling back to hook deltas: {e}");
     }
 
     /* run message loop */
@@ -230,6 +249,7 @@ fn start_routine(
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
+                    PREV_POS.take();
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
@@ -296,26 +316,66 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     });
     ENTRY_POINT.replace(entry_point);
 
-    /* notify main thread */
+    /* notify main thread without ever blocking the WH_MOUSE_LL callback */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
     let active = ACTIVE_CLIENT.get().expect("active client");
-    blocking_send_event(active, CaptureEvent::Begin);
+    if let Err(e) = try_send_event(active, CaptureEvent::Begin) {
+        log::warn!("failed to enqueue capture begin: {e}");
+        ACTIVE_CLIENT.take();
+        return false;
+    }
 
     ret
 }
 
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode < 0 {
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+    }
+
+    let mouse_low_level: MSLLHOOKSTRUCT = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
+    if mouse_low_level.dwExtraInfo == HOPSCOT_INJECTED_EXTRA_INFO {
+        if wparam.0 == WM_MOUSEMOVE as usize {
+            LAST_INJECTED_AT.replace(Some(Instant::now()));
+            let curr_pos = (mouse_low_level.pt.x, mouse_low_level.pt.y);
+            let prev_pos = PREV_POS.get().unwrap_or(curr_pos);
+            PREV_POS.replace(Some(curr_pos));
+            if ACTIVE_CLIENT.get().is_none() {
+                let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
+                    update_display_regions(displays, generation);
+                    display_util::entered_barrier(prev_pos, curr_pos, displays)
+                });
+                if let Some(pos) = entered {
+                    if CLIENTS.with_borrow(|clients| clients.contains(&pos)) {
+                        let _ = try_send_event(pos, CaptureEvent::Begin);
+                    }
+                }
+            }
+        }
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+    }
+
+    // Ignore other injected pointer moves so synthetic cursor warps don't trigger edge crossings.
+    if wparam.0 == WM_MOUSEMOVE as usize && (mouse_low_level.flags & LLMHF_INJECTED) != 0 {
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+    }
+
     let active = check_client_activation(wparam, lparam);
 
     /* no client was active */
     if !active {
-        return CallNextHookEx(None, ncode, wparam, lparam);
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
     }
 
     /* get active client if any */
     let Some(pos) = ACTIVE_CLIENT.get() else {
         return LRESULT(1);
     };
+
+    // Raw Input (WM_INPUT) supplies relative deltas when active; skip hook motion to avoid doubles.
+    if wparam.0 == WM_MOUSEMOVE as usize && RAW_INPUT_SEEN.get() {
+        return LRESULT(1);
+    }
 
     /* convert to lan-mouse event */
     let Some(pointer_event) = to_mouse_event(wparam, lparam) else {
@@ -332,9 +392,18 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 }
 
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode < 0 {
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+    }
+
+    let kb: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    if kb.dwExtraInfo == HOPSCOT_INJECTED_EXTRA_INFO {
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+    }
+
     /* get active client if any */
     let Some(client) = ACTIVE_CLIENT.get() else {
-        return CallNextHookEx(None, ncode, wparam, lparam);
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
     };
 
     /* convert to key event */
@@ -351,16 +420,93 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 }
 
 unsafe extern "system" fn window_proc(
-    _hwnd: HWND,
+    hwnd: HWND,
     uint: u32,
-    _wparam: WPARAM,
-    _lparam: LPARAM,
+    wparam: WPARAM,
+    lparam: LPARAM,
 ) -> LRESULT {
-    if uint == WM_DISPLAYCHANGE {
-        log::debug!("display resolution changed");
-        DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
+    match uint {
+        WM_DISPLAYCHANGE => {
+            log::debug!("display resolution changed");
+            DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
+            LRESULT(0)
+        }
+        WM_INPUT => {
+            handle_raw_input(lparam);
+            unsafe { DefWindowProcW(hwnd, uint, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, uint, wparam, lparam) },
     }
-    LRESULT(1)
+}
+
+fn handle_raw_input(lparam: LPARAM) {
+    let mut raw = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let copied = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut _),
+            RID_INPUT,
+            Some(&mut raw as *mut _ as *mut _),
+            &mut size,
+            header_size,
+        )
+    };
+    if copied == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+        return;
+    }
+
+    let mouse = unsafe { raw.data.mouse };
+    if mouse.ulExtraInformation as usize == HOPSCOT_INJECTED_EXTRA_INFO {
+        return;
+    }
+    if (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) != 0 {
+        return;
+    }
+
+    let (dx, dy) = (mouse.lLastX, mouse.lLastY);
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    RAW_INPUT_SEEN.set(true);
+
+    if let Some(pos) = ACTIVE_CLIENT.get() {
+        let _ = try_send_event(
+            pos,
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+                time: 0,
+                dx: dx as f64,
+                dy: dy as f64,
+            })),
+        );
+        return;
+    }
+
+    if LAST_INJECTED_AT
+        .get()
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(40))
+    {
+        return;
+    }
+
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+
+    let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
+        update_display_regions(displays, generation);
+        CLIENTS.with_borrow(|clients| {
+            display_util::edge_push_at_boundary((pt.x, pt.y), dx, dy, displays, clients)
+        })
+    });
+    if let Some(pos) = entered {
+        ACTIVE_CLIENT.replace(Some(pos));
+        ENTRY_POINT.replace((pt.x, pt.y));
+        if try_send_event(pos, CaptureEvent::Begin).is_err() {
+            ACTIVE_CLIENT.take();
+        }
+    }
 }
 
 static DISPLAY_RESOLUTION_GENERATION: AtomicI32 = AtomicI32::new(1);

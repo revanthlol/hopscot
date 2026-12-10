@@ -5,8 +5,8 @@ use std::{net::IpAddr, time::Duration};
 use thiserror::Error;
 
 use lan_mouse_ipc::{
-    ClientHandle, ConnectionError, FrontendEvent, FrontendRequest, IpcError, Position,
-    connect_async,
+    AsyncFrontendEventReader, ClientHandle, ConnectionError, FrontendEvent, FrontendRequest,
+    IpcError, Position, connect_async,
 };
 
 #[derive(Debug, Error)]
@@ -18,6 +18,8 @@ pub enum CliError {
     Ipc(#[from] IpcError),
     #[error("service did not return its public fingerprint")]
     FingerprintUnavailable,
+    #[error("service did not acknowledge request in time")]
+    ResponseTimeout,
 }
 
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
@@ -96,22 +98,43 @@ mod tests {
     }
 }
 
+async fn drain_sync(rx: &mut AsyncFrontendEventReader) -> Result<Option<String>, CliError> {
+    let mut fingerprint = None;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx.next().await {
+            match event? {
+                FrontendEvent::PublicKeyFingerprint(fp) => fingerprint = Some(fp),
+                FrontendEvent::AuthorizedUpdated(_) => return Ok(fingerprint),
+                _ => {}
+            }
+        }
+        Err(CliError::ResponseTimeout)
+    })
+    .await
+    .map_err(|_| CliError::ResponseTimeout)?
+}
+
 async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
     let (mut rx, mut tx) = connect_async(Some(Duration::from_millis(500))).await?;
+    // Drain the automatic initial Sync burst before sending requests so a fast
+    // close on Windows loopback TCP cannot trigger RST while unread Sync data
+    // remains in the receive buffer.
+    let initial_fp = drain_sync(&mut rx).await?;
+    let mut needs_sync_ack = false;
+
     match cmd {
         CliSubcommand::Fingerprint => {
-            tx.request(FrontendRequest::Sync).await?;
-            return tokio::time::timeout(Duration::from_secs(2), async {
-                while let Some(event) = rx.next().await {
-                    if let FrontendEvent::PublicKeyFingerprint(fingerprint) = event? {
-                        println!("{fingerprint}");
-                        return Ok(());
-                    }
-                }
-                Err(CliError::FingerprintUnavailable)
-            })
-            .await
-            .map_err(|_| CliError::FingerprintUnavailable)?;
+            let fingerprint = if let Some(fp) = initial_fp {
+                fp
+            } else {
+                tx.request(FrontendRequest::Sync).await?;
+                drain_sync(&mut rx)
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or(CliError::FingerprintUnavailable)?
+            };
+            println!("{fingerprint}");
         }
         CliSubcommand::AddClient(Client {
             hostname,
@@ -121,70 +144,98 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
             leave_hook,
         }) => {
             tx.request(FrontendRequest::Create).await?;
-            while let Some(e) = rx.next().await {
-                if let FrontendEvent::Created(handle, _, _) = e? {
-                    if let Some(hostname) = hostname {
-                        tx.request(FrontendRequest::UpdateHostname(handle, Some(hostname)))
-                            .await?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(e) = rx.next().await {
+                    if let FrontendEvent::Created(handle, _, _) = e? {
+                        if let Some(hostname) = hostname {
+                            tx.request(FrontendRequest::UpdateHostname(handle, Some(hostname)))
+                                .await?;
+                        }
+                        if let Some(port) = port {
+                            tx.request(FrontendRequest::UpdatePort(handle, port))
+                                .await?;
+                        }
+                        if let Some(ips) = ips {
+                            tx.request(FrontendRequest::UpdateFixIps(handle, ips))
+                                .await?;
+                        }
+                        if let Some(enter_hook) = enter_hook {
+                            tx.request(FrontendRequest::UpdateEnterHook(handle, Some(enter_hook)))
+                                .await?;
+                        }
+                        if let Some(leave_hook) = leave_hook {
+                            tx.request(FrontendRequest::UpdateLeaveHook(handle, Some(leave_hook)))
+                                .await?;
+                        }
+                        return Ok::<(), CliError>(());
                     }
-                    if let Some(port) = port {
-                        tx.request(FrontendRequest::UpdatePort(handle, port))
-                            .await?;
-                    }
-                    if let Some(ips) = ips {
-                        tx.request(FrontendRequest::UpdateFixIps(handle, ips))
-                            .await?;
-                    }
-                    if let Some(enter_hook) = enter_hook {
-                        tx.request(FrontendRequest::UpdateEnterHook(handle, Some(enter_hook)))
-                            .await?;
-                    }
-                    if let Some(leave_hook) = leave_hook {
-                        tx.request(FrontendRequest::UpdateLeaveHook(handle, Some(leave_hook)))
-                            .await?;
-                    }
-                    break;
                 }
-            }
+                Err(CliError::ResponseTimeout)
+            })
+            .await
+            .map_err(|_| CliError::ResponseTimeout)??;
+            needs_sync_ack = true;
         }
-        CliSubcommand::RemoveClient { id } => tx.request(FrontendRequest::Delete(id)).await?,
-        CliSubcommand::Activate { id } => tx.request(FrontendRequest::Activate(id, true)).await?,
+        CliSubcommand::RemoveClient { id } => {
+            tx.request(FrontendRequest::Delete(id)).await?;
+            needs_sync_ack = true;
+        }
+        CliSubcommand::Activate { id } => {
+            tx.request(FrontendRequest::Activate(id, true)).await?;
+            needs_sync_ack = true;
+        }
         CliSubcommand::Deactivate { id } => {
-            tx.request(FrontendRequest::Activate(id, false)).await?
+            tx.request(FrontendRequest::Activate(id, false)).await?;
+            needs_sync_ack = true;
         }
         CliSubcommand::List => {
             tx.request(FrontendRequest::Enumerate()).await?;
-            while let Some(e) = rx.next().await {
-                if let FrontendEvent::Enumerate(clients) = e? {
-                    for (handle, config, state) in clients {
-                        let host = config.hostname.unwrap_or("unknown".to_owned());
-                        let port = config.port;
-                        let pos = config.pos;
-                        let active = state.active;
-                        let ips = state.ips;
-                        println!(
-                            "id {handle}: {host}:{port} ({pos}) active: {active}, ips: {ips:?}"
-                        );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(e) = rx.next().await {
+                    if let FrontendEvent::Enumerate(clients) = e? {
+                        for (handle, config, state) in clients {
+                            let host = config.hostname.unwrap_or("unknown".to_owned());
+                            let port = config.port;
+                            let pos = config.pos;
+                            let active = state.active;
+                            let ips = state.ips;
+                            println!(
+                                "id {handle}: {host}:{port} ({pos}) active: {active}, ips: {ips:?}"
+                            );
+                        }
+                        return Ok::<(), CliError>(());
                     }
-                    break;
                 }
-            }
+                Err(CliError::ResponseTimeout)
+            })
+            .await
+            .map_err(|_| CliError::ResponseTimeout)??;
         }
         CliSubcommand::SetHost { id, host } => {
             tx.request(FrontendRequest::UpdateHostname(id, host))
-                .await?
+                .await?;
+            needs_sync_ack = true;
         }
         CliSubcommand::SetPort { id, port } => {
-            tx.request(FrontendRequest::UpdatePort(id, port)).await?
+            tx.request(FrontendRequest::UpdatePort(id, port)).await?;
+            needs_sync_ack = true;
         }
         CliSubcommand::SetPosition { id, pos } => {
-            tx.request(FrontendRequest::UpdatePosition(id, pos)).await?
+            tx.request(FrontendRequest::UpdatePosition(id, pos)).await?;
+            needs_sync_ack = true;
         }
         CliSubcommand::SetIps { id, ips } => {
-            tx.request(FrontendRequest::UpdateFixIps(id, ips)).await?
+            tx.request(FrontendRequest::UpdateFixIps(id, ips)).await?;
+            needs_sync_ack = true;
         }
-        CliSubcommand::EnableCapture => tx.request(FrontendRequest::EnableCapture).await?,
-        CliSubcommand::EnableEmulation => tx.request(FrontendRequest::EnableEmulation).await?,
+        CliSubcommand::EnableCapture => {
+            tx.request(FrontendRequest::EnableCapture).await?;
+            needs_sync_ack = true;
+        }
+        CliSubcommand::EnableEmulation => {
+            tx.request(FrontendRequest::EnableEmulation).await?;
+            needs_sync_ack = true;
+        }
         CliSubcommand::AuthorizeKey {
             description,
             sha256_fingerprint,
@@ -193,13 +244,24 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                 description,
                 sha256_fingerprint,
             ))
-            .await?
+            .await?;
+            needs_sync_ack = true;
         }
         CliSubcommand::RemoveAuthorizedKey { sha256_fingerprint } => {
             tx.request(FrontendRequest::RemoveAuthorizedKey(sha256_fingerprint))
-                .await?
+                .await?;
+            needs_sync_ack = true;
         }
-        CliSubcommand::SaveConfig => tx.request(FrontendRequest::SaveConfiguration).await?,
+        CliSubcommand::SaveConfig => {
+            tx.request(FrontendRequest::SaveConfiguration).await?;
+            needs_sync_ack = true;
+        }
     }
+
+    if needs_sync_ack {
+        tx.request(FrontendRequest::Sync).await?;
+        let _ = drain_sync(&mut rx).await?;
+    }
+    let _ = tx.shutdown().await;
     Ok(())
 }

@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -68,6 +69,10 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    /// an incoming peer started controlling this device from `Position`
+    IncomingEntered(Position),
+    /// an incoming peer stopped controlling this device from `Position`
+    IncomingLeft(Position),
 }
 
 impl Capture {
@@ -85,6 +90,7 @@ impl Capture {
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
             conn,
+            edge_guard: EdgeGuard::default(),
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
@@ -144,6 +150,18 @@ impl Capture {
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
+
+    pub(crate) fn incoming_entered(&self, pos: lan_mouse_ipc::Position) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::IncomingEntered(to_capture_pos(pos)));
+    }
+
+    pub(crate) fn incoming_left(&self, pos: lan_mouse_ipc::Position) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::IncomingLeft(to_capture_pos(pos)));
+    }
 }
 
 /// debounce a statement `$st`, i.e. the statement is executed only if the
@@ -163,12 +181,66 @@ macro_rules! debounce {
     };
 }
 
+const ARRIVAL_GRACE: Duration = Duration::from_millis(250);
+const RETURN_COOLDOWN: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BeginDecision {
+    /// Suppress accidental bounce immediately after an incoming peer enters.
+    SuppressIncomingBounce,
+    /// Return control to the incoming peer at this edge and hold off outgoing capture.
+    ReturnToIncoming,
+    /// Suppress immediate re-entry right after returning from a peer.
+    SuppressCooldown,
+    /// Normal capture begin (either EnterOnly without tracked state, or outgoing Default).
+    AllowNormal,
+}
+
+#[derive(Default)]
+struct EdgeGuard {
+    incoming_entered_at: HashMap<Position, Instant>,
+    return_cooldown_at: HashMap<Position, Instant>,
+}
+
+impl EdgeGuard {
+    fn on_incoming_entered(&mut self, pos: Position, now: Instant) {
+        self.incoming_entered_at.insert(pos, now);
+    }
+
+    fn on_incoming_left(&mut self, pos: Position) {
+        self.incoming_entered_at.remove(&pos);
+    }
+
+    fn on_peer_returned(&mut self, pos: Position, now: Instant) {
+        self.return_cooldown_at.insert(pos, now);
+    }
+
+    fn on_begin(&mut self, pos: Position, now: Instant) -> BeginDecision {
+        if let Some(&entered_at) = self.incoming_entered_at.get(&pos) {
+            if now.saturating_duration_since(entered_at) < ARRIVAL_GRACE {
+                return BeginDecision::SuppressIncomingBounce;
+            }
+            self.incoming_entered_at.remove(&pos);
+            self.return_cooldown_at.insert(pos, now);
+            return BeginDecision::ReturnToIncoming;
+        }
+        if let Some(&left_at) = self.return_cooldown_at.get(&pos) {
+            if now.saturating_duration_since(left_at) < RETURN_COOLDOWN {
+                return BeginDecision::SuppressCooldown;
+            }
+            self.return_cooldown_at.remove(&pos);
+        }
+        BeginDecision::AllowNormal
+    }
+}
+
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
     conn: LanMouseConnection,
+    edge_guard: EdgeGuard,
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
@@ -206,6 +278,13 @@ impl CaptureTask {
             .2
     }
 
+    fn enter_only_at(&self, pos: Position) -> Option<CaptureHandle> {
+        self.captures
+            .iter()
+            .find(|&&(_, p, t)| p == pos && t == CaptureType::EnterOnly)
+            .map(|&(h, ..)| h)
+    }
+
     async fn run(mut self) {
         loop {
             if let Err(e) = self.do_capture().await {
@@ -220,6 +299,12 @@ impl CaptureTask {
                         CaptureRequest::Release => { /* nothing to do */ }
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
+                        }
+                        CaptureRequest::IncomingEntered(pos) => {
+                            self.edge_guard.on_incoming_entered(pos, Instant::now());
+                        }
+                        CaptureRequest::IncomingLeft(pos) => {
+                            self.edge_guard.on_incoming_left(pos);
                         }
                     },
                     _ = self.cancellation_token.cancelled() => return,
@@ -295,6 +380,10 @@ impl CaptureTask {
                         // client disconnected
                         ProtoEvent::Leave(_) => {
                             log::info!("releasing capture: left remote client device region");
+                            if let Some(active_handle) = self.active_client {
+                                let pos = self.get_pos(active_handle);
+                                self.edge_guard.on_peer_returned(pos, Instant::now());
+                            }
                             self.release_capture(capture).await?;
                         },
                         _ => {}
@@ -324,6 +413,12 @@ impl CaptureTask {
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
+                    CaptureRequest::IncomingEntered(pos) => {
+                        self.edge_guard.on_incoming_entered(pos, Instant::now());
+                    }
+                    CaptureRequest::IncomingLeft(pos) => {
+                        self.edge_guard.on_incoming_left(pos);
+                    }
                 },
                 _ = self.cancellation_token.cancelled() => break,
             }
@@ -345,9 +440,35 @@ impl CaptureTask {
         }
 
         if event == CaptureEvent::Begin {
-            self.event_tx
-                .send(ICaptureEvent::CaptureBegin(handle))
-                .expect("channel closed");
+            let pos = self.get_pos(handle);
+            match self.edge_guard.on_begin(pos, Instant::now()) {
+                BeginDecision::SuppressIncomingBounce => {
+                    log::debug!("suppressing immediate return bounce @ {pos}");
+                    capture.release().await?;
+                    return Ok(());
+                }
+                BeginDecision::ReturnToIncoming => {
+                    let return_handle = self.enter_only_at(pos).unwrap_or(handle);
+                    self.event_tx
+                        .send(ICaptureEvent::CaptureBegin(return_handle))
+                        .expect("channel closed");
+                    if self.active_client.is_some() {
+                        self.release_capture(capture).await?;
+                    } else {
+                        capture.release().await?;
+                    }
+                    return Ok(());
+                }
+                BeginDecision::SuppressCooldown => {
+                    capture.release().await?;
+                    return Ok(());
+                }
+                BeginDecision::AllowNormal => {
+                    self.event_tx
+                        .send(ICaptureEvent::CaptureBegin(handle))
+                        .expect("channel closed");
+                }
+            }
         }
 
         // enter only capture (for incoming connections)
@@ -369,6 +490,10 @@ impl CaptureTask {
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
                 .expect("channel closed");
+        }
+
+        if Some(handle) != self.active_client {
+            return Ok(());
         }
 
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
@@ -495,5 +620,51 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_guard_suppresses_arrival_bounce_and_cooldown() {
+        let mut guard = EdgeGuard::default();
+        let t0 = Instant::now();
+        guard.on_incoming_entered(Position::Left, t0);
+
+        assert_eq!(
+            guard.on_begin(Position::Left, t0 + Duration::from_millis(50)),
+            BeginDecision::SuppressIncomingBounce
+        );
+        assert_eq!(
+            guard.on_begin(Position::Left, t0 + Duration::from_millis(300)),
+            BeginDecision::ReturnToIncoming
+        );
+        // Paired handle in the same crossing batch is suppressed cleanly.
+        assert_eq!(
+            guard.on_begin(Position::Left, t0 + Duration::from_millis(310)),
+            BeginDecision::SuppressCooldown
+        );
+        // After cooldown expires, outgoing capture works normally.
+        assert_eq!(
+            guard.on_begin(Position::Left, t0 + Duration::from_millis(600)),
+            BeginDecision::AllowNormal
+        );
+    }
+
+    #[test]
+    fn edge_guard_suppresses_immediate_reentry_after_peer_leave() {
+        let mut guard = EdgeGuard::default();
+        let t0 = Instant::now();
+        guard.on_peer_returned(Position::Right, t0);
+        assert_eq!(
+            guard.on_begin(Position::Right, t0 + Duration::from_millis(100)),
+            BeginDecision::SuppressCooldown
+        );
+        assert_eq!(
+            guard.on_begin(Position::Right, t0 + Duration::from_millis(300)),
+            BeginDecision::AllowNormal
+        );
     }
 }

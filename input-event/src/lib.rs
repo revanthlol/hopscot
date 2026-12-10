@@ -13,6 +13,10 @@ pub const BTN_MIDDLE: u32 = 0x112;
 pub const BTN_BACK: u32 = 0x113;
 pub const BTN_FORWARD: u32 = 0x114;
 
+/// Marker stamped into Windows `SendInput` `dwExtraInfo` so capture hooks and
+/// Raw Input ignore Hopscot's own injected events instead of looping them back.
+pub const HOPSCOT_INJECTED_EXTRA_INFO: usize = 0x484F_5053;
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum PointerEvent {
     /// relative motion event

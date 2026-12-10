@@ -1,13 +1,14 @@
 use super::error::{EmulationError, WindowsEmulationCreationError};
 use input_event::{
-    BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    scancode,
+    BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, HOPSCOT_INJECTED_EXTRA_INFO,
+    KeyboardEvent, PointerEvent, scancode,
 };
 
 use async_trait::async_trait;
+use std::collections::HashSet;
 use std::io;
 use std::ops::BitOrAssign;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
@@ -24,36 +25,96 @@ use super::{Emulation, EmulationHandle};
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
+const UIPI_LOG_COOLDOWN: Duration = Duration::from_secs(2);
 
 pub(crate) struct WindowsEmulation {
     repeat_task: Option<AbortHandle>,
+    rem_x: f64,
+    rem_y: f64,
+    pressed_buttons: HashSet<u32>,
+    last_refusal_log: Option<Instant>,
 }
 
 impl WindowsEmulation {
     pub(crate) fn new() -> Result<Self, WindowsEmulationCreationError> {
-        Ok(Self { repeat_task: None })
+        Ok(Self {
+            repeat_task: None,
+            rem_x: 0.0,
+            rem_y: 0.0,
+            pressed_buttons: HashSet::new(),
+            last_refusal_log: None,
+        })
+    }
+
+    fn consume_subpixel(&mut self, dx: f64, dy: f64) -> (i32, i32) {
+        self.rem_x += dx;
+        self.rem_y += dy;
+        let ix = self.rem_x.trunc() as i32;
+        let iy = self.rem_y.trunc() as i32;
+        self.rem_x -= ix as f64;
+        self.rem_y -= iy as f64;
+        (ix, iy)
+    }
+
+    fn handle_send_result(&mut self, res: Result<(), EmulationError>) {
+        if let Err(e) = res {
+            self.kill_repeat_task();
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+            let should_log = self
+                .last_refusal_log
+                .is_none_or(|t| t.elapsed() >= UIPI_LOG_COOLDOWN);
+            if should_log {
+                self.last_refusal_log = Some(Instant::now());
+                log::warn!(
+                    "{e}; keeping emulation active for automatic recovery on normal windows (use elevated mode to control admin windows)"
+                );
+            }
+        }
+    }
+
+    fn release_pressed_buttons(&mut self) {
+        for button in self.pressed_buttons.drain().collect::<Vec<_>>() {
+            let _ = mouse_button(button, 0);
+        }
     }
 }
 
 #[async_trait]
 impl Emulation for WindowsEmulation {
     async fn consume(&mut self, event: Event, _: EmulationHandle) -> Result<(), EmulationError> {
-        match event {
+        let res = match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
-                    rel_mouse(dx as i32, dy as i32)?;
+                    let (ix, iy) = self.consume_subpixel(dx, dy);
+                    if ix != 0 || iy != 0 {
+                        rel_mouse(ix, iy)
+                    } else {
+                        Ok(())
+                    }
                 }
                 PointerEvent::Button {
                     time: _,
                     button,
                     state,
-                } => mouse_button(button, state)?,
+                } => {
+                    match state {
+                        0 => {
+                            self.pressed_buttons.remove(&button);
+                        }
+                        1 => {
+                            self.pressed_buttons.insert(button);
+                        }
+                        _ => {}
+                    }
+                    mouse_button(button, state)
+                }
                 PointerEvent::Axis {
                     time: _,
                     axis,
                     value,
-                } => scroll(axis, value as i32)?,
-                PointerEvent::AxisDiscrete120 { axis, value } => scroll(axis, value)?,
+                } => scroll(axis, value as i32),
+                PointerEvent::AxisDiscrete120 { axis, value } => scroll(axis, value),
             },
             Event::Keyboard(keyboard_event) => match keyboard_event {
                 KeyboardEvent::Key {
@@ -62,25 +123,36 @@ impl Emulation for WindowsEmulation {
                     state,
                 } => {
                     match state {
-                        // pressed
+                        // released
                         0 => self.kill_repeat_task(),
+                        // pressed
                         1 => self.spawn_repeat_task(key).await,
                         _ => {}
                     }
-                    key_event(key, state)?;
+                    key_event(key, state)
                 }
-                KeyboardEvent::Modifiers { .. } => {}
+                KeyboardEvent::Modifiers { .. } => Ok(()),
             },
-        }
-        // FIXME
+        };
+        self.handle_send_result(res);
         Ok(())
     }
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {}
+    async fn destroy(&mut self, _handle: EmulationHandle) {
+        self.kill_repeat_task();
+        self.release_pressed_buttons();
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+    }
 
-    async fn terminate(&mut self) {}
+    async fn terminate(&mut self) {
+        self.kill_repeat_task();
+        self.release_pressed_buttons();
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+    }
 }
 
 impl WindowsEmulation {
@@ -148,7 +220,7 @@ fn rel_mouse(dx: i32, dy: i32) -> Result<(), EmulationError> {
         mouseData: 0,
         dwFlags: MOUSEEVENTF_MOVE,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: HOPSCOT_INJECTED_EXTRA_INFO,
     };
     send_mouse_input(mi)
 }
@@ -184,7 +256,7 @@ fn mouse_button(button: u32, state: u32) -> Result<(), EmulationError> {
         mouseData: mouse_data,
         dwFlags: dw_flags,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: HOPSCOT_INJECTED_EXTRA_INFO,
     };
     send_mouse_input(mi)
 }
@@ -202,7 +274,7 @@ fn scroll(axis: u8, value: i32) -> Result<(), EmulationError> {
         mouseData: value as u32,
         dwFlags: event_type,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: HOPSCOT_INJECTED_EXTRA_INFO,
     };
     send_mouse_input(mi)
 }
@@ -226,7 +298,7 @@ fn key_event(key: u32, state: u8) -> Result<(), EmulationError> {
         wScan: scancode,
         dwFlags: flags,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: HOPSCOT_INJECTED_EXTRA_INFO,
     };
     send_keyboard_input(ki)
 }
@@ -249,4 +321,20 @@ fn linux_keycode_to_windows_scancode(linux_keycode: u32) -> Option<u16> {
     };
     log::trace!("windows code: {windows_scancode:?}");
     Some(windows_scancode as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subpixel_deltas_accumulate_without_dropping_fractional_motion() {
+        let mut emu = WindowsEmulation::new().unwrap();
+        assert_eq!(emu.consume_subpixel(0.4, -0.4), (0, 0));
+        assert_eq!(emu.consume_subpixel(0.4, -0.4), (0, 0));
+        assert_eq!(emu.consume_subpixel(0.4, -0.4), (1, -1));
+        // Residual should now be ~0.2, -0.2
+        assert_eq!(emu.consume_subpixel(0.4, -0.4), (0, 0));
+        assert_eq!(emu.consume_subpixel(0.4, -0.4), (1, -1));
+    }
 }
